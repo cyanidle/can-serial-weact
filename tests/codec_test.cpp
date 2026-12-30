@@ -1,15 +1,14 @@
 #include "slcan.h"
 
-#include <QCanBusFrame>
-#include <QCoreApplication>
-
 #include <cstdio>
+#include <string>
+#include <vector>
 
 using namespace weact::slcan;
 
 static int failures = 0;
 
-static void check(bool condition, const char *what)
+static void check(bool condition, char const* what)
 {
     if (condition)
         return;
@@ -17,19 +16,21 @@ static void check(bool condition, const char *what)
     std::fprintf(stderr, "FAIL: %s\n", what);
 }
 
-static void checkEqual(const QByteArray &actual, const QByteArray &expected, const char *what)
+static void checkEqual(std::string const& actual, std::string const& expected, char const* what)
 {
     if (actual == expected)
         return;
     ++failures;
-    std::fprintf(stderr, "FAIL: %s (got '%s', expected '%s')\n", what, actual.constData(), expected.constData());
+    std::fprintf(stderr, "FAIL: %s (got '%s', expected '%s')\n", what, actual.c_str(), expected.c_str());
 }
 
-static QCanBusFrame classicFrame(quint32 id, const QByteArray &payload, bool extended = false)
+static Frame frame(uint32_t id, std::vector<uint8_t> payload, bool extended = false)
 {
-    QCanBusFrame frame{QCanBusFrame::FrameId(id), payload};
-    frame.setExtendedFrameFormat(extended);
-    return frame;
+    Frame f;
+    f.id = id;
+    f.extended = extended;
+    f.payload = std::move(payload);
+    return f;
 }
 
 static void testDlcTable()
@@ -37,106 +38,107 @@ static void testDlcTable()
     check(dlcToLength(8) == 8, "dlc 8 -> 8 bytes");
     check(dlcToLength(9) == 12, "dlc 9 -> 12 bytes");
     check(dlcToLength(15) == 64, "dlc F -> 64 bytes");
-    check(lengthToDlc(64) == 15, "64 bytes -> dlc F");
+    check(lengthToDlc(64) == std::optional<uint8_t>(15), "64 bytes -> dlc F");
     check(!lengthToDlc(9).has_value(), "9 bytes is not a CAN FD length");
 }
 
 static void testEncode()
 {
-    QString error;
+    std::string error;
 
-    checkEqual(encode(classicFrame(0x123, QByteArray::fromHex("DEADBEEF")), error),
-        QByteArrayLiteral("t1234DEADBEEF\r"), "classic standard frame");
-    checkEqual(encode(classicFrame(0x123, QByteArray::fromHex("DEADBEEF"), true), error),
-        QByteArrayLiteral("T000001234DEADBEEF\r"), "classic extended frame");
+    checkEqual(encode(frame(0x123, {0xDE, 0xAD, 0xBE, 0xEF}), error),
+        "t1234DEADBEEF\r", "classic standard frame");
+    checkEqual(encode(frame(0x123, {0xDE, 0xAD, 0xBE, 0xEF}, true), error),
+        "T000001234DEADBEEF\r", "classic extended frame");
 
-    QCanBusFrame fd(classicFrame(0x123, QByteArray(64, '\xAA')));
-    fd.setFlexibleDataRateFormat(true);
-    fd.setBitrateSwitch(true);
-    checkEqual(encode(fd, error), QByteArrayLiteral("b123F") + QByteArray(128, 'A') + QByteArrayLiteral("\r"),
+    auto fd = frame(0x123, std::vector<uint8_t>(64, 0xAA));
+    fd.fd = true;
+    fd.brs = true;
+    checkEqual(encode(fd, error), "b123F" + std::string(128, 'A') + "\r",
         "CAN FD frame with BRS");
 
-    fd.setBitrateSwitch(false);
-    checkEqual(encode(fd, error), QByteArrayLiteral("d123F") + QByteArray(128, 'A') + QByteArrayLiteral("\r"),
+    fd.brs = false;
+    checkEqual(encode(fd, error), "d123F" + std::string(128, 'A') + "\r",
         "CAN FD frame without BRS");
 
-    fd.setExtendedFrameFormat(true);
-    checkEqual(encode(fd, error), QByteArrayLiteral("D00000123F") + QByteArray(128, 'A') + QByteArrayLiteral("\r"),
+    fd.extended = true;
+    checkEqual(encode(fd, error), "D00000123F" + std::string(128, 'A') + "\r",
         "CAN FD extended frame");
 
-    QCanBusFrame remote(classicFrame(0x123, QByteArray(8, '\0')));
-    remote.setFrameType(QCanBusFrame::RemoteRequestFrame);
-    checkEqual(encode(remote, error), QByteArrayLiteral("r1238\r"), "remote request frame");
+    auto remote = frame(0x123, std::vector<uint8_t>(8, 0));
+    remote.remote = true;
+    checkEqual(encode(remote, error), "r1238\r", "remote request frame");
 
-    check(encode(classicFrame(0x123, QByteArray(9, '\0')), error).isEmpty(), "9 bytes do not fit classic CAN");
-    check(encode(classicFrame(0x800, QByteArray(1, '\0')), error).isEmpty(), "0x800 does not fit a standard id");
-    check(encode(classicFrame(0x123, QByteArray(10, '\0')), error).isEmpty(), "10 bytes is not a CAN FD length");
+    check(encode(frame(0x123, std::vector<uint8_t>(9, 0)), error).empty(), "9 bytes do not fit classic CAN");
+    check(encode(frame(0x800, std::vector<uint8_t>(1, 0)), error).empty(), "0x800 does not fit a standard id");
+    check(encode(frame(0x123, std::vector<uint8_t>(10, 0)), error).empty(), "10 bytes is not a CAN FD length");
 
-    QCanBusFrame fdShort(classicFrame(0x7ff, QByteArray(12, '\x11')));
-    fdShort.setFlexibleDataRateFormat(true);
-    checkEqual(encode(fdShort, error), QByteArrayLiteral("d7FF9") + QByteArray(24, '1') + QByteArrayLiteral("\r"),
+    auto fdShort = frame(0x7ff, std::vector<uint8_t>(12, 0x11));
+    fdShort.fd = true;
+    checkEqual(encode(fdShort, error), "d7FF9" + std::string(24, '1') + "\r",
         "CAN FD 12 byte payload uses dlc 9");
 }
 
 static void testParse()
 {
-    const auto classic = parse(QByteArrayLiteral("t1234DEADBEEF"));
+    const auto classic = parse("t1234DEADBEEF");
     check(classic.has_value(), "parse classic frame");
     if (classic) {
-        check(classic->frameId() == 0x123, "parsed classic id");
-        check(classic->payload() == QByteArray::fromHex("DEADBEEF"), "parsed classic payload");
-        check(!classic->hasExtendedFrameFormat(), "parsed classic format");
-        check(!classic->hasFlexibleDataRateFormat(), "parsed classic is not FD");
+        check(classic->id == 0x123, "parsed classic id");
+        check(classic->payload == std::vector<uint8_t>({0xDE, 0xAD, 0xBE, 0xEF}), "parsed classic payload");
+        check(!classic->extended, "parsed classic format");
+        check(!classic->fd, "parsed classic is not FD");
     }
 
-    const auto ext = parse(QByteArrayLiteral("T1F33445581122334455667788"));
-    check(ext && ext->frameId() == 0x1f334455 && ext->hasExtendedFrameFormat(), "parse extended frame");
-    check(ext && ext->payload().size() == 8, "parsed extended payload length");
+    const auto ext = parse("T1F33445581122334455667788");
+    check(ext && ext->id == 0x1f334455 && ext->extended, "parse extended frame");
+    check(ext && ext->payload.size() == 8, "parsed extended payload length");
 
-    check(!parse(QByteArrayLiteral("T1F3344558112233445566778")).has_value(), "odd payload digit count is rejected");
+    check(!parse("T1F3344558112233445566778").has_value(), "odd payload digit count is rejected");
 
-    const auto fd = parse(QByteArrayLiteral("b123F") + QByteArray(128, 'A'));
-    check(fd && fd->hasFlexibleDataRateFormat() && fd->hasBitrateSwitch(), "parse CAN FD frame with BRS");
-    check(fd && fd->payload().size() == 64, "parsed CAN FD payload length");
-    check(fd && fd->payload() == QByteArray(64, '\xaa'), "parsed CAN FD payload bytes");
+    const auto fd = parse("b123F" + std::string(128, 'A'));
+    check(fd && fd->fd && fd->brs, "parse CAN FD frame with BRS");
+    check(fd && fd->payload.size() == 64, "parsed CAN FD payload length");
+    check(fd && fd->payload == std::vector<uint8_t>(64, 0xaa), "parsed CAN FD payload bytes");
 
-    const auto fdNoBrs = parse(QByteArrayLiteral("D00000123A") + QByteArray(32, '5'));
-    check(fdNoBrs && !fdNoBrs->hasBitrateSwitch() && fdNoBrs->payload().size() == 16,
+    const auto fdNoBrs = parse("D00000123A" + std::string(32, '5'));
+    check(fdNoBrs && !fdNoBrs->brs && fdNoBrs->payload.size() == 16,
         "parse CAN FD extended frame without BRS");
 
-    const auto remote = parse(QByteArrayLiteral("r1238"));
-    check(remote && remote->frameType() == QCanBusFrame::RemoteRequestFrame && remote->payload().size() == 8,
+    const auto remote = parse("r1238");
+    check(remote && remote->remote && remote->payload.size() == 8,
         "parse remote request frame");
 
-    check(!parse(QByteArrayLiteral("t1239DEADBEEF")).has_value(), "classic frame with dlc 9 is rejected");
-    check(!parse(QByteArrayLiteral("t1234DEADBE")).has_value(), "truncated payload is rejected");
-    check(!parse(QByteArrayLiteral("WeAct Studio V1.0.0.0")).has_value(), "text is not a frame");
-    check(!parse(QByteArrayLiteral("t12Z4DEADBEEF")).has_value(), "non hex digits are rejected");
+    check(!parse("t1239DEADBEEF").has_value(), "classic frame with dlc 9 is rejected");
+    check(!parse("t1234DEADBE").has_value(), "truncated payload is rejected");
+    check(!parse("WeAct Studio V1.0.0.0").has_value(), "text is not a frame");
+    check(!parse("t12Z4DEADBEEF").has_value(), "non hex digits are rejected");
 }
 
 static void testBitrates()
 {
-    check(nominalCode(500000) == QChar('6'), "500 kbit/s is S6");
-    check(nominalCode(1000000) == QChar('8'), "1 Mbit/s is S8");
-    check(nominalCode(10000) == QChar('0'), "10 kbit/s is S0");
-    check(nominalCode(83300) == QChar('9'), "83.3 kbit/s is S9");
+    check(nominalCode(500000) == std::optional<char>('6'), "500 kbit/s is S6");
+    check(nominalCode(1000000) == std::optional<char>('8'), "1 Mbit/s is S8");
+    check(nominalCode(10000) == std::optional<char>('0'), "10 kbit/s is S0");
+    check(nominalCode(83300) == std::optional<char>('9'), "83.3 kbit/s is S9");
     check(!nominalCode(400000).has_value(), "400 kbit/s has no standard code");
 
-    check(dataCode(5000000) == QChar('5'), "5 Mbit/s is Y5");
-    check(dataCode(2000000) == QChar('2'), "2 Mbit/s is Y2");
+    check(dataCode(5000000) == std::optional<char>('5'), "5 Mbit/s is Y5");
+    check(dataCode(2000000) == std::optional<char>('2'), "2 Mbit/s is Y2");
     check(!dataCode(6000000).has_value(), "6 Mbit/s has no standard code");
 
-    check(customNominal(1000000) == QStringLiteral("S2C0F"), "1 Mbit/s custom timing uses a 75% sample point");
-    check(customData(5000000) == QStringLiteral("Y0803"), "5 Mbit/s data phase custom timing");
+    check(customNominal(1000000) == std::optional<std::string>("S2C0F"),
+        "1 Mbit/s custom timing uses a 75% sample point");
+    check(customData(5000000) == std::optional<std::string>("Y0803"),
+        "5 Mbit/s data phase custom timing");
     check(!customNominal(123456).has_value(), "123.456 kbit/s is not exact on the 60 MHz clock");
 
-    check(customNominal(1000000)->toLatin1().size() == 5, "custom nominal code keeps the Sxxyy shape");
+    check(customNominal(1000000) && customNominal(1000000)->size() == 5,
+        "custom nominal code keeps the Sxxyy shape");
 }
 
-int main(int argc, char **argv)
+int main()
 {
-    QCoreApplication app(argc, argv);
-
     testDlcTable();
     testEncode();
     testParse();

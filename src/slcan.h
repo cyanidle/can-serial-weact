@@ -1,16 +1,18 @@
 #pragma once
 
-#include <QCanBusFrame>
-#include <QByteArray>
-#include <QChar>
-#include <QString>
-
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace weact::slcan {
 
-inline constexpr quint32 ClockHz = 120'000'000;
-inline constexpr quint32 FixedDiv = 2;
+// WeAct USB2CANFDV2 stock firmware: the LAWICEL/SLCAN ASCII protocol extended
+// with CAN FD frames (d/D/b/B) and data-phase bitrate codes (Y*). Timings are
+// programmed on a 60 MHz clock.
+inline constexpr uint32_t ClockHz = 120'000'000;
+inline constexpr uint32_t FixedDiv = 2;
 
 inline constexpr int NominalSeg1Min = 0x02;
 inline constexpr int NominalSeg1Max = 0xff;
@@ -25,19 +27,28 @@ inline constexpr int DataSeg2Max = 0x10;
 inline constexpr int MaxClassicPayload = 8;
 inline constexpr int MaxFdPayload = 64;
 
+struct Frame {
+    uint32_t id = 0;
+    bool extended = false;
+    bool fd = false;
+    bool brs = false;
+    bool remote = false;
+    std::vector<uint8_t> payload;
+};
+
 bool isHexDigit(char c);
 
-QByteArray hexText(quint32 value, int digits);
+std::string hexText(uint32_t value, int digits);
 
-quint8 dlcToLength(quint8 dlc);
-std::optional<quint8> lengthToDlc(int length);
+uint8_t dlcToLength(uint8_t dlc);
+std::optional<uint8_t> lengthToDlc(int length);
 
-QByteArray encode(const QCanBusFrame &frame, QString &error);
-std::optional<QCanBusFrame> parse(const QByteArray &line);
+std::string encode(Frame const& frame, std::string& error);
+std::optional<Frame> parse(std::string_view line);
 
-std::optional<QChar> nominalCode(quint32 bitrate);
-std::optional<QChar> dataCode(quint32 bitrate);
-std::optional<QString> customNominal(quint32 bitrate);
-std::optional<QString> customData(quint32 bitrate);
+std::optional<char> nominalCode(uint32_t bitrate);
+std::optional<char> dataCode(uint32_t bitrate);
+std::optional<std::string> customNominal(uint32_t bitrate);
+std::optional<std::string> customData(uint32_t bitrate);
 
 }
