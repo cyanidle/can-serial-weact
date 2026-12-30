@@ -63,11 +63,11 @@ at a time — the firmware answers one command before the next — and closes th
 (`C`) on shutdown. Frames written to the worker while the init stream is still running are
 queued and sent once the bus is open.
 
-Two processes (or two workers) on the same stick would split each other's replies, so the
-device is `flock`ed for the worker's lifetime: the second one fails with
-`<port> is already in use by another process`. Each command, a frame included, is awaited
-for at most 500 ms; a frame the device never answers is reported as an error and the next
-one is sent.
+Two processes (or two workers) on the same stick would split each other's replies, so on
+POSIX the device is `flock`ed for the worker's lifetime: the second one fails with
+`<port> is already in use by another process` (on Windows the COM handle itself is
+exclusive). Each command, a frame included, is awaited for at most 500 ms; a frame the
+device never answers is reported as an error and the next one is sent.
 
 Received identifier filters (`filters`) are matched in software like the `virtualcan`
 backend does; the firmware's single standard/extended filter registers are not programmed.

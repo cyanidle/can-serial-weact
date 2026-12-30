@@ -184,7 +184,7 @@ private:
         if (!commandInFlight) {
             if (inst) {
                 inst->Warn("can", "{}: unexpected {} from the SLCAN device",
-                    device, ok ? "acknowledgement" : "failure reply");
+                    device, ok ? "acknowledgement (a late reply?)" : "failure reply");
             }
             return;
         }
@@ -299,12 +299,12 @@ public:
 
         addInitCommand("O\r", "open command - check the bitrate settings");
 
+        lockDevice();
         SerialPort::Options opts;
         opts.path = device;
         opts.baud = 115200;
         opts.read = true;
         opts.write = true;
-        lockDevice();
         try {
             port = std::make_unique<SerialPort>(loop, opts);
         } catch (...) {
