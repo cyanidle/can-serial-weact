@@ -32,12 +32,18 @@ while True:
         line, buf = buf.split(b"\r", 1)
         text = line.decode("ascii", "replace")
         out("CMD " + text)
-        os.write(m, b"\r")
         if len(text) >= 5 and text[0] in "tTdDbBrR":
-            out("TX " + text)
-            os.write(m, line + b"\r")
-        elif text == "O":
-            os.write(m, b"t7FF2BEEF\r")
+            if text.startswith("t1FF"):
+                # the firmware's failure reply: nobody acknowledged the frame
+                os.write(m, b"\x07")
+            else:
+                os.write(m, b"\r")
+                out("TX " + text)
+                os.write(m, line + b"\r")
+        else:
+            os.write(m, b"\r")
+            if text == "O":
+                os.write(m, b"t7FF2BEEF\r")
 ]]
 
 local peer = Process { program = "python3", arguments = { "-c", peer_py } }
@@ -141,11 +147,31 @@ local function start(port)
     check(wait_for(function() return sent_seen("b321F" .. string.rep("5A", 64)) end, 1000),
         "device saw the encoded FD frame with BRS")
 
-    local errors = {}
-    for _, ev in ipairs(can_events) do
-        if ev.error then errors[#errors + 1] = ev.error end
+    local function errors()
+        local out = {}
+        for _, ev in ipairs(can_events) do
+            if ev.error then out[#out + 1] = ev.error end
+        end
+        return out
     end
-    check(#errors == 0, "no CAN worker errors: " .. table.concat(errors, "; "))
+    check(#errors() == 0, "no CAN worker errors: " .. table.concat(errors(), "; "))
+
+    -- a rejected frame is reported, not fatal: the next frame still goes out
+    can { frame_id = 0x1FF, payload = "\x00" }
+    check(wait_for(function()
+        for _, err in ipairs(errors()) do
+            if err:find("no acknowledgement", 1, true) then return true end
+        end
+        return false
+    end, 2000), "a frame the bus did not acknowledge is reported")
+    local rejected = 0
+    for _, err in ipairs(errors()) do
+        if err:find("no acknowledgement", 1, true) then rejected = rejected + 1 end
+    end
+    check(rejected == 1, "exactly one error per rejected frame, got " .. rejected)
+    can { frame_id = 0x1FE, payload = "\x07" }
+    check(wait_for(function() return find_frame(0x1FE) ~= nil end, 2000),
+        "the connection stays alive after a rejected frame")
 
     done = true
     log.info("serialcan_pty OK")

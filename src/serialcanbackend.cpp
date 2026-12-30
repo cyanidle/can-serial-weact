@@ -35,6 +35,7 @@ class WeactCanBackend final : public CanBackend, public std::enable_shared_from_
     std::deque<BusFrame> txQueue;
     Command inFlight;
     bool commandInFlight = false;
+    bool initInFlight = false;
     bool ready = false;
     bool failed = false;
     bool closed = false;
@@ -63,6 +64,7 @@ private:
         if (!initQueue.empty()) {
             inFlight = std::move(initQueue.front());
             initQueue.pop_front();
+            initInFlight = true;
             send(inFlight.text);
             timeoutId = loop->StartTimer(CommandTimeoutMs, [self = shared_from_this()] {
                 self->timeoutId = 0;
@@ -88,6 +90,7 @@ private:
             return;
         }
         inFlight = Command{text, "frame transmission"};
+        initInFlight = false;
         send(inFlight.text);
     }
 
@@ -166,9 +169,17 @@ private:
         stopTimeout();
         commandInFlight = false;
         if (!ok) {
-            fail(device + " rejected the " + inFlight.what);
+            if (initInFlight) {
+                fail(device + " rejected the " + inFlight.what);
+                return;
+            }
+            // the firmware answers 0x07 when nobody acknowledged the frame on
+            // the bus: report it, keep the port open and take the next frame
+            reportError(device + ": frame was not transmitted (no acknowledgement on the bus)");
+            pump();
             return;
         }
+        initInFlight = false;
         if (!ready && initQueue.empty()) {
             // the open command was the last one: the bus is on
             ready = true;
