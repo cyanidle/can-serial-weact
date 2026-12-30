@@ -36,6 +36,9 @@ while True:
             if text.startswith("t1FF"):
                 # the firmware's failure reply: nobody acknowledged the frame
                 os.write(m, b"\x07")
+            elif text.startswith("t2FF"):
+                # the device swallows this frame: no reply of any kind
+                pass
             else:
                 os.write(m, b"\r")
                 out("TX " + text)
@@ -124,6 +127,13 @@ local function start(port)
     check(table.concat(commands_seen(), ",") == "C,H0,M0,A0,S6,Y2,O",
         "init command sequence, got " .. table.concat(commands_seen(), ","))
 
+    local second_ok, second_err = pcall(function()
+        return CAN { plugin = "serialcan-weact", device = port }
+    end)
+    check(not second_ok, "a second worker on the same port is refused")
+    check(tostring(second_err):find("already in use", 1, true) ~= nil,
+        "the refusal names the busy port: " .. tostring(second_err))
+
     check(wait_for(function() return find_frame(0x7FF) ~= nil end, 2000),
         "unsolicited classic frame from the device arrives")
     local beacon = find_frame(0x7FF)
@@ -172,6 +182,18 @@ local function start(port)
     can { frame_id = 0x1FE, payload = "\x07" }
     check(wait_for(function() return find_frame(0x1FE) ~= nil end, 2000),
         "the connection stays alive after a rejected frame")
+
+    -- a frame the device never answers is reported and does not wedge the queue
+    can { frame_id = 0x2FF, payload = "\x01" }
+    check(wait_for(function()
+        for _, err in ipairs(errors()) do
+            if err:find("got no reply", 1, true) then return true end
+        end
+        return false
+    end, 2000), "a frame the device never answers times out")
+    can { frame_id = 0x2FE, payload = "\x02" }
+    check(wait_for(function() return find_frame(0x2FE) ~= nil end, 2000),
+        "the next frame goes out after a timed out one")
 
     done = true
     log.info("serialcan_pty OK")

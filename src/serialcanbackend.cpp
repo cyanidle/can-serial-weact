@@ -9,6 +9,14 @@
 
 #include <deque>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 namespace radapter::can {
 
 namespace {
@@ -30,6 +38,9 @@ class WeactCanBackend final : public CanBackend, public std::enable_shared_from_
     ErrorFn onError;
 
     std::unique_ptr<SerialPort> port;
+#ifndef _WIN32
+    int lockFd = -1;
+#endif
     std::string buffer;
     std::deque<Command> initQueue;
     std::deque<BusFrame> txQueue;
@@ -66,11 +77,7 @@ private:
             initQueue.pop_front();
             initInFlight = true;
             send(inFlight.text);
-            timeoutId = loop->StartTimer(CommandTimeoutMs, [self = shared_from_this()] {
-                self->timeoutId = 0;
-                self->fail(self->device + " did not answer the " + self->inFlight.what
-                    + " - is the WeAct SLCAN firmware running?");
-            });
+            armTimeout();
             return;
         }
         if (!ready || txQueue.empty()) return;
@@ -92,6 +99,21 @@ private:
         inFlight = Command{text, "frame transmission"};
         initInFlight = false;
         send(inFlight.text);
+        armTimeout();
+    }
+
+    void armTimeout() {
+        timeoutId = loop->StartTimer(CommandTimeoutMs, [self = shared_from_this()] {
+            self->timeoutId = 0;
+            if (self->initInFlight) {
+                self->fail(self->device + " did not answer the " + self->inFlight.what
+                    + " - is the WeAct SLCAN firmware running?");
+                return;
+            }
+            self->commandInFlight = false;
+            self->reportError(self->device + ": the frame transmission got no reply");
+            self->pump();
+        });
     }
 
     void send(std::string const& text) {
@@ -203,6 +225,27 @@ private:
             port->Close();
             port.reset();
         }
+#ifndef _WIN32
+        if (lockFd >= 0) {
+            ::close(lockFd);
+            lockFd = -1;
+        }
+#endif
+    }
+
+    void lockDevice() {
+#ifndef _WIN32
+        lockFd = ::open(device.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+        if (lockFd < 0) {
+            Raise("could not open '{}': {}", device, std::strerror(errno));
+        }
+        if (::flock(lockFd, LOCK_EX | LOCK_NB) != 0) {
+            std::string err = std::strerror(errno);
+            ::close(lockFd);
+            lockFd = -1;
+            Raise("{} is already in use by another process ({})", device, err);
+        }
+#endif
     }
 
     void fail(string const& msg) {
@@ -261,7 +304,13 @@ public:
         opts.baud = 115200;
         opts.read = true;
         opts.write = true;
-        port = std::make_unique<SerialPort>(loop, opts);
+        lockDevice();
+        try {
+            port = std::make_unique<SerialPort>(loop, opts);
+        } catch (...) {
+            closePort();
+            throw;
+        }
     }
 
     ~WeactCanBackend() override {
